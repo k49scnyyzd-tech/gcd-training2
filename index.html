@@ -1710,6 +1710,7 @@
         if (res.ok) {
           const json = await res.json().catch(() => ({ok: false, error: "応答解析エラー"}));
           if (json && json.authRequired) {
+            AppState.authError = "GASがトークン検証で弾きました（サーバー側: " + String(json.verifyReason || "unknown") + "）";
             handleAuthRequired();
             if (liveBadge) liveBadge.textContent = "🔒 LINEログインが必要です";
             return json;
@@ -1763,7 +1764,7 @@
         }
         const json = await res.json().catch(() => null);
         if (json && json.authRequired) {
-          AppState.authError = "GASがトークン検証で弾きました（サーバー側）";
+          AppState.authError = "GASがトークン検証で弾きました（サーバー側: " + String(json.verifyReason || "unknown") + "）";
           handleAuthRequired();
           return false;
         }
