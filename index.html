@@ -1158,7 +1158,7 @@
     // PIN はサーバー側でハッシュのみを保存する。画面側の比較はしない。
     const IS_DEV_MODE = false;
     const MY_LIFF_ID = "2012530587-COmH7suN";
-    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbz-e6OTwKN8HePM0vZKVM20ucZQmR98El9JFh_0uW4WF_0wwaxjl50VK8D5jBcsIw6P/exec";
+    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbwkOqCqqLmaYWcdhYYZM5xKYBrjQxcwR5vDTUB2ydvv6Ktb7Sn2wG1O0Q1HdhVAIhMq/exec";
     const VENUE_MAP_URL = "https://x.gd/FFibO";
     const STORAGE_KEY = "gcd_merged_training_state_v2";
     // IDトークンはメモリ内のみに保持し、localStorage には保存しない。
@@ -1425,6 +1425,7 @@
       isInitialAuthChecking: true,
       authChecked: false,
       authRequired: false,
+      authError: "",
       serverIsOwner: false,
       serverIsAdmin: false,
       serverFlagsKnown: false,
@@ -1746,6 +1747,7 @@
       if (!silent && liveBadge) liveBadge.textContent = "⏳ 最新データ取得中...";
       const idToken = await getLineIdToken();
       if (!idToken) {
+        AppState.authError = "IDトークンが取れていません（fetch時）";
         AppState.authRequired = true;
         return false;
       }
@@ -1761,6 +1763,7 @@
         }
         const json = await res.json().catch(() => null);
         if (json && json.authRequired) {
+          AppState.authError = "GASがトークン検証で弾きました（サーバー側）";
           handleAuthRequired();
           return false;
         }
@@ -3844,7 +3847,7 @@
       if (AppState.authRequired) {
         $("#header-user-badge").textContent = "👤 ゲスト（LINEログインが必要です）";
         if (mainEl) {
-          mainEl.innerHTML = `<section class="panel"><h2>LINEログインが必要です</h2><p>このアプリはLINEアプリから開いてください。ブラウザだけではデータは表示されません。LINEで開き直しても表示されない場合は、オーナーへ連絡してください。</p></section>`;
+          mainEl.innerHTML = `<section class="panel"><h2>LINEログインが必要です</h2><p>このアプリはLINEアプリから開いてください。ブラウザだけではデータは表示されません。LINEで開き直しても表示されない場合は、オーナーへ連絡してください。</p>${AppState.authError ? `<p>原因: ${esc(AppState.authError)}</p>` : ""}</section>`;
         }
         return;
       }
@@ -4498,6 +4501,7 @@
       (async () => {
         try {
           if (!window.liff || !MY_LIFF_ID) {
+            AppState.authError = "LIFF SDKが読み込めていません";
             AppState.authRequired = true;
             AppState.isInitialAuthChecking = false;
             render();
@@ -4506,14 +4510,20 @@
           }
           await liff.init({liffId: MY_LIFF_ID});
           if (!liff.isLoggedIn()) {
+            AppState.authError = "LIFFにログインしていません（ログイン画面へ移動します）";
             liff.login();
             return;
           }
-          const profile = await liff.getProfile();
-          AppState.currentUserId = profile.userId;
-          AppState.lineDisplayName = profile.displayName || "";
+          try {
+            const profile = await liff.getProfile();
+            AppState.currentUserId = profile.userId;
+            AppState.lineDisplayName = profile.displayName || "";
+          } catch (profileErr) {
+            AppState.authError = "プロフィール取得に失敗しましたが、トークンで続行します";
+          }
           const token = await getLineIdToken();
           if (!token) {
+            AppState.authError = "IDトークンが取れていません（openidの許可が必要です）";
             AppState.authRequired = true;
             AppState.isInitialAuthChecking = false;
             render();
@@ -4523,6 +4533,7 @@
           AppState.authChecked = true;
         } catch (err) {
           console.warn("LIFF初期化スキップ:", err);
+          AppState.authError = "LIFF初期化エラー: " + String(err && err.message || err);
           AppState.authRequired = true;
           AppState.isInitialAuthChecking = false;
           render();
