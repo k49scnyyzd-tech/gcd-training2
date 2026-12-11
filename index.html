@@ -1153,16 +1153,17 @@
 
   <script>
     // ==================== JS: STATE & CONFIG ====================
+    // 安全化版: 秘密情報（オーナーパスワード・PIN）はこのファイルに書かない。
+    // オーナーパスワードは Apps Script のスクリプトプロパティにのみ置き、
+    // PIN はサーバー側でハッシュのみを保存する。画面側の比較はしない。
     const IS_DEV_MODE = false;
     const MY_LIFF_ID = "2012530587-COmH7suN";
     const GAS_API_URL = "https://script.google.com/macros/s/AKfycbwkOqCqqLmaYWcdhYYZM5xKYBrjQxcwR5vDTUB2ydvv6Ktb7Sn2wG1O0Q1HdhVAIhMq/exec";
     const VENUE_MAP_URL = "https://x.gd/FFibO";
-    const DEFAULT_ADMIN_PIN = "123123";
-    const DEFAULT_TRAINER_PIN = "123123";
-    const OWNER_MASTER_PASS = "gcd2026";
     const STORAGE_KEY = "gcd_merged_training_state_v2";
-    const DEVICE_USER_ID_KEY = "gcd_device_user_id_v1";
-    const OWNER_SESSION_KEY = "gcd_owner_verified_session_v1";
+    // IDトークンはメモリ内のみに保持し、localStorage には保存しない。
+    let LINE_ID_TOKEN = "";
+    let LINE_ID_TOKEN_EXP_MS = 0;
 
     const DEFAULT_AREAS = ["金山", "名駅", "栄", "桜山", "今池", "伏見", "錦"];
 
@@ -1214,37 +1215,49 @@
       month: "long", day: "numeric", weekday: "short", timeZone: "Asia/Tokyo"
     });
 
-    function getOrCreateDeviceUserId() {
+    function clearLegacySecretsFromStorage() {
+      // 旧版が残した自己申告のオーナーセッション等を削除する。
       try {
-        let uid = localStorage.getItem(DEVICE_USER_ID_KEY);
-        if (!uid) {
-          uid = "dev_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-          localStorage.setItem(DEVICE_USER_ID_KEY, uid);
-        }
-        return uid;
-      } catch (e) {
-        return "dev_session_" + Date.now();
-      }
-    }
-
-    function getSavedOwnerSession() {
-      try {
-        const raw = localStorage.getItem(OWNER_SESSION_KEY);
-        return raw ? JSON.parse(raw) : null;
-      } catch (e) {
-        return null;
-      }
-    }
-
-    function saveOwnerSession(ownerId, ownerName = "") {
-      try {
-        localStorage.setItem(OWNER_SESSION_KEY, JSON.stringify({
-          verified: true,
-          ownerId: String(ownerId || ""),
-          ownerName: String(ownerName || ""),
-          savedAt: new Date().toISOString()
-        }));
+        localStorage.removeItem("gcd_owner_verified_session_v1");
+        localStorage.removeItem("gcd_device_user_id_v1");
       } catch (e) { }
+    }
+
+    function stripSecretsFromStateObject(st) {
+      if (!st || !st.config) return;
+      delete st.config.adminPin;
+      delete st.config.trainerPin;
+      delete st.config.pin;
+      delete st.config.pinHashes;
+    }
+
+    function safeSheetUrl(url) {
+      const u = String(url || "");
+      if (/^https:\/\/docs\.google\.com\/spreadsheets\//.test(u)) return u;
+      return "https://docs.google.com/spreadsheets/";
+    }
+
+    function decodeJwtExpMs(token) {
+      try {
+        const parts = String(token).split(".");
+        if (parts.length !== 3) return 0;
+        const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+        return (Number(payload.exp) || 0) * 1000;
+      } catch (e) { return 0; }
+    }
+
+    async function getLineIdToken() {
+      if (LINE_ID_TOKEN && LINE_ID_TOKEN_EXP_MS > Date.now() + 60000) return LINE_ID_TOKEN;
+      try {
+        if (!window.liff || !liff.isLoggedIn()) return "";
+        const t = liff.getIDToken();
+        if (!t) return "";
+        const expMs = decodeJwtExpMs(t);
+        if (expMs && expMs <= Date.now() + 60000) { LINE_ID_TOKEN = ""; LINE_ID_TOKEN_EXP_MS = 0; return ""; }
+        LINE_ID_TOKEN = t;
+        LINE_ID_TOKEN_EXP_MS = expMs || 0;
+        return LINE_ID_TOKEN;
+      } catch (e) { return ""; }
     }
 
     function addMonths(ym, delta) {
@@ -1368,8 +1381,7 @@
       return {
         config: {
           email: "manager@goodcrewdining.example.com",
-          adminPin: DEFAULT_ADMIN_PIN,
-          trainerPin: DEFAULT_TRAINER_PIN,
+          // PIN の値はクライアントに置かない。サーバーがハッシュのみを持つ。
           operating: operatingDefaults(),
           operatingRevision: 1,
           newcomerProfileEnabled: true,
@@ -1408,9 +1420,17 @@
       isTrainerPinVerified: false,
       isAdminPinVerified: false,
       busy: false,
-      currentUserId: getOrCreateDeviceUserId(),
+      currentUserId: "",
       lineDisplayName: "",
       isInitialAuthChecking: true,
+      authChecked: false,
+      authRequired: false,
+      serverIsOwner: false,
+      serverIsAdmin: false,
+      serverFlagsKnown: false,
+      pinSet: false,
+      pinChangeRequired: false,
+      pendingNotifications: [],
       newcomerSaveFeedback: "",
       trSaveFeedback: "",
       draftCalendarMap: {},
@@ -1428,11 +1448,10 @@
     }
 
     function isOwnerUser(p = getCurrentPerson()) {
+      // サーバーが検証したフラグが分かれば、それを最優先する。
+      // 画面側の表示はセキュリティ境界ではない。実際の権限はサーバーが判定する。
+      if (AppState.serverFlagsKnown) return AppState.serverIsOwner === true;
       if (p && (p.isOwner === true || p.isSuperAdmin === true)) return true;
-      const savedOwner = getSavedOwnerSession();
-      if (savedOwner && savedOwner.verified) {
-        if (!savedOwner.ownerId || savedOwner.ownerId === AppState.currentUserId) return true;
-      }
       return false;
     }
 
@@ -1600,34 +1619,68 @@
     }
 
     function dispatchLineNotifications(recipientIds, subject, body) {
+      // LINE 送信はサーバー側で宛先と回数を検証して行う。
+      // ここでは送信キューに入れるだけで、任意文面の直送はしない。
       const adminIds = (AppState.state.people || [])
         .filter(p => (p.isOwner || p.isSuperAdmin || p.isAdmin || p.role === "admin") && p.active && !p.deletedAt)
         .map(p => p.id);
       const uniqueIds = Array.from(new Set([...(recipientIds || []), ...adminIds]));
       if (uniqueIds.length === 0) return;
-      const text = `${subject}\n${body}`;
-
-      uniqueIds.forEach(uid => {
-        if (uid && String(uid).startsWith("U")) {
-          syncWithGAS("notifyLine", {to: uid, text});
-        }
+      AppState.pendingNotifications.push({
+        recipientIds: uniqueIds,
+        subject: String(subject || "").slice(0, 120),
+        body: String(body || "").slice(0, 500)
       });
+      if (AppState.pendingNotifications.length > 20) {
+        AppState.pendingNotifications.splice(0, AppState.pendingNotifications.length - 20);
+      }
+    }
+
+    function applyServerFlags(json) {
+      if (!json) return;
+      if (typeof json.serverIsOwner === "boolean") { AppState.serverIsOwner = json.serverIsOwner; AppState.serverFlagsKnown = true; }
+      if (typeof json.serverIsAdmin === "boolean") { AppState.serverIsAdmin = json.serverIsAdmin; AppState.serverFlagsKnown = true; }
+      if (typeof json.pinSet === "boolean") AppState.pinSet = json.pinSet;
+      if (typeof json.pinChangeRequired === "boolean") AppState.pinChangeRequired = json.pinChangeRequired;
+      if (json.currentUserId) AppState.currentUserId = json.currentUserId;
+      if (json.revision && AppState.state) AppState.state.revision = json.revision;
+    }
+
+    function handleAuthRequired() {
+      LINE_ID_TOKEN = "";
+      LINE_ID_TOKEN_EXP_MS = 0;
+      AppState.authRequired = true;
+      AppState.authChecked = false;
+      AppState.serverFlagsKnown = false;
+      AppState.serverIsOwner = false;
+      AppState.serverIsAdmin = false;
+      try { localStorage.removeItem(STORAGE_KEY); } catch (e) { }
+      AppState.state = createInitialState();
+      render();
     }
 
     let __syncDebounceTimer = null;
     async function persistLocal(immediate = false) {
+      if (!AppState.currentUserId) {
+        return {ok: false, authRequired: true, error: "LINEログインが必要です。LINEアプリから開き直してください。"};
+      }
       try {
+        stripSecretsFromStateObject(AppState.state);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(AppState.state));
       } catch (e) {
         console.warn("localStorage保存スキップ:", e);
       }
       clearTimeout(__syncDebounceTimer);
       if (immediate) {
-        const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state});
+        const pending = [...AppState.pendingNotifications];
+        const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending});
+        if (res && res.ok) AppState.pendingNotifications.splice(0, pending.length);
         return res;
       } else {
-        __syncDebounceTimer = setTimeout(() => {
-          syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state});
+        __syncDebounceTimer = setTimeout(async () => {
+          const pending = [...AppState.pendingNotifications];
+          const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending});
+          if (res && res.ok) AppState.pendingNotifications.splice(0, pending.length);
         }, 350);
         return {ok: true, queued: true};
       }
@@ -1636,6 +1689,11 @@
     async function syncWithGAS(action, payload = {}) {
       const liveBadge = $("#live-sync-badge");
       if (liveBadge) liveBadge.textContent = "⏳ スプレッドシート保存中...";
+      const idToken = await getLineIdToken();
+      if (!idToken) {
+        if (liveBadge) liveBadge.textContent = "🔒 LINEログインが必要です";
+        return {ok: false, authRequired: true, error: "LINEログインが必要です。LINEアプリから開き直してください。"};
+      }
       try {
         const res = await fetch(GAS_API_URL, {
           method: "POST",
@@ -1643,20 +1701,27 @@
           body: JSON.stringify({
             action,
             actorId: AppState.currentUserId,
-            ownerVerified: isOwnerUser(),
+            idToken,
             ...payload
           })
         });
         const stamp = nowTimeStr();
         if (res.ok) {
           const json = await res.json().catch(() => ({ok: false, error: "応答解析エラー"}));
+          if (json && json.authRequired) {
+            handleAuthRequired();
+            if (liveBadge) liveBadge.textContent = "🔒 LINEログインが必要です";
+            return json;
+          }
           if (json && json.ok) {
+            applyServerFlags(json);
             if (AppState.state?.config?.sharedRoster && (action === "syncAll" || action === "resyncRoster" || action === "claimOwner")) {
               AppState.state.config.sharedRoster.lastSuccessAt = json.syncedAt || new Date().toISOString();
               AppState.state.config.sharedRoster.pending = 0;
               AppState.state.config.sharedRoster.failed = 0;
             }
             try {
+              stripSecretsFromStateObject(AppState.state);
               localStorage.setItem(STORAGE_KEY, JSON.stringify(AppState.state));
             } catch (e) { }
             if (liveBadge) liveBadge.textContent = `🟢 保存完了 ${stamp}`;
@@ -1666,6 +1731,7 @@
             return json || {ok: false, error: "保存に失敗しました"};
           }
         } else {
+          if (res.status === 401 || res.status === 403) handleAuthRequired();
           if (liveBadge) liveBadge.textContent = "⚠️ 通信エラー";
           return {ok: false, error: `HTTP ${res.status}`};
         }
@@ -1678,37 +1744,56 @@
     async function fetchLatestFromGAS(silent = false) {
       const liveBadge = $("#live-sync-badge");
       if (!silent && liveBadge) liveBadge.textContent = "⏳ 最新データ取得中...";
+      const idToken = await getLineIdToken();
+      if (!idToken) {
+        AppState.authRequired = true;
+        return false;
+      }
       try {
-        const res = await fetch(GAS_API_URL + "?t=" + Date.now());
-        if (res.ok) {
-          const json = await res.json();
-          if (json && json.ok && json.data && Array.isArray(json.data.people)) {
-            AppState.state = json.data;
-            if (!Array.isArray(AppState.state.cancelledBookings)) AppState.state.cancelledBookings = [];
-            if (!Array.isArray(AppState.state.swaps)) AppState.state.swaps = [];
-            if (!Array.isArray(AppState.state.events)) AppState.state.events = [];
-            if (!Array.isArray(AppState.state.messages)) AppState.state.messages = [];
-            normalizeStoresCatalog(AppState.state);
-            if (!AppState.state.config) AppState.state.config = createInitialState().config;
-            if (!AppState.state.config.operating) AppState.state.config.operating = operatingDefaults();
-            if (!AppState.state.config.sharedRoster) {
-              AppState.state.config.sharedRoster = {enabled: true, url: "https://docs.google.com/spreadsheets/", pending: 0, failed: 0, lastSuccessAt: ""};
-            }
-            if (!AppState.state.config.adminPin && AppState.state.config.pin) {
-              AppState.state.config.adminPin = AppState.state.config.pin;
-            }
-            if (!AppState.state.config.trainerPin) {
-              AppState.state.config.trainerPin = AppState.state.config.adminPin || DEFAULT_TRAINER_PIN;
-            }
-            await reconcileOwnerSessionWithState();
-            rebuildAutoSlots();
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(AppState.state));
-            } catch (e) { }
-            const stamp = nowTimeStr();
-            if (liveBadge) liveBadge.textContent = `🟢 同期済 ${stamp}`;
-            return true;
+        const res = await fetch(GAS_API_URL, {
+          method: "POST",
+          headers: {"Content-Type": "text/plain"},
+          body: JSON.stringify({action: "getState", idToken})
+        });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) handleAuthRequired();
+          return false;
+        }
+        const json = await res.json().catch(() => null);
+        if (json && json.authRequired) {
+          handleAuthRequired();
+          return false;
+        }
+        if (json && json.ok && json.data === null) {
+          AppState.authChecked = true;
+          AppState.authRequired = false;
+          applyServerFlags(json);
+          return false;
+        }
+        if (json && json.ok && json.data && Array.isArray(json.data.people)) {
+          AppState.state = json.data;
+          stripSecretsFromStateObject(AppState.state);
+          if (!Array.isArray(AppState.state.cancelledBookings)) AppState.state.cancelledBookings = [];
+          if (!Array.isArray(AppState.state.swaps)) AppState.state.swaps = [];
+          if (!Array.isArray(AppState.state.events)) AppState.state.events = [];
+          if (!Array.isArray(AppState.state.messages)) AppState.state.messages = [];
+          normalizeStoresCatalog(AppState.state);
+          if (!AppState.state.config) AppState.state.config = createInitialState().config;
+          if (!AppState.state.config.operating) AppState.state.config.operating = operatingDefaults();
+          if (!AppState.state.config.sharedRoster) {
+            AppState.state.config.sharedRoster = {enabled: true, url: "", pending: 0, failed: 0, lastSuccessAt: ""};
           }
+          AppState.authChecked = true;
+          AppState.authRequired = false;
+          applyServerFlags(json);
+          rebuildAutoSlots();
+          try {
+            stripSecretsFromStateObject(AppState.state);
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(AppState.state));
+          } catch (e) { }
+          const stamp = nowTimeStr();
+          if (liveBadge) liveBadge.textContent = `🟢 同期済 ${stamp}`;
+          return true;
         }
       } catch (e) {
         if (liveBadge) liveBadge.textContent = "🟡 オフライン";
@@ -1716,80 +1801,24 @@
       return false;
     }
 
-    async function reconcileOwnerSessionWithState() {
-      const savedOwner = getSavedOwnerSession();
-      if (!savedOwner || !savedOwner.verified || !AppState.state) return;
-
-      // 現在のIDが既にスタッフマスタ上でオーナーならOK
-      const currentPerson = AppState.state.people.find(p => p.id === AppState.currentUserId && !p.deletedAt);
-      if (currentPerson && (currentPerson.isOwner || currentPerson.isSuperAdmin)) {
-        AppState.isAdminPinVerified = true;
-        AppState.isTrainerPinVerified = true;
-        saveOwnerSession(currentPerson.id, currentPerson.name);
-        return;
-      }
-
-      // 保存されていたオーナーIDがスプレッドシート上に存在する場合はIDを引き継ぐ・または現在IDにもオーナー付与して同期
-      let storedOwner = null;
-      if (savedOwner.ownerId) {
-        storedOwner = AppState.state.people.find(
-          p => p.id === savedOwner.ownerId && !p.deletedAt && (p.isOwner || p.isSuperAdmin)
-        );
-      }
-
-      if (storedOwner) {
-        if (!String(AppState.currentUserId).startsWith("U")) {
-          AppState.currentUserId = storedOwner.id;
-          try {
-            localStorage.setItem(DEVICE_USER_ID_KEY, storedOwner.id);
-          } catch (e) { }
-        } else {
-          // LINEログインIDに切り替わった場合は新IDにもオーナー権限を付与してGASへ反映
-          const linePerson = getCurrentPerson(true);
-          if (!linePerson.name) linePerson.name = AppState.lineDisplayName || storedOwner.name || "オーナー";
-          linePerson.isOwner = true;
-          linePerson.isSuperAdmin = true;
-          linePerson.isAdmin = true;
-          if (linePerson.role === "newcomer") linePerson.role = "admin";
-          linePerson.active = true;
-          linePerson.deletedAt = null;
-          saveOwnerSession(linePerson.id, linePerson.name);
-          await syncWithGAS("claimOwner", {
-            actorId: linePerson.id,
-            ownerPass: OWNER_MASTER_PASS,
-            state: AppState.state
-          });
-        }
-        AppState.isAdminPinVerified = true;
-        AppState.isTrainerPinVerified = true;
-      }
-    }
-
     function loadCachedStateFast() {
+      clearLegacySecretsFromStorage();
       let localData = null;
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) localData = JSON.parse(raw);
       } catch (e) { }
       AppState.state = localData || createInitialState();
+      stripSecretsFromStateObject(AppState.state);
       normalizeStoresCatalog(AppState.state);
       if (!AppState.state.config) AppState.state.config = createInitialState().config;
       if (!AppState.state.config.operating) AppState.state.config.operating = operatingDefaults();
-      if (!AppState.state.config.adminPin) AppState.state.config.adminPin = AppState.state.config.pin || DEFAULT_ADMIN_PIN;
-      if (!AppState.state.config.trainerPin) AppState.state.config.trainerPin = DEFAULT_TRAINER_PIN;
       if (!AppState.state.config.sharedRoster) {
-        AppState.state.config.sharedRoster = {enabled: true, url: "https://docs.google.com/spreadsheets/", pending: 0, failed: 0, lastSuccessAt: ""};
+        AppState.state.config.sharedRoster = {enabled: true, url: "", pending: 0, failed: 0, lastSuccessAt: ""};
       }
-      const savedOwner = getSavedOwnerSession();
-      if (savedOwner && savedOwner.verified) {
-        const currentPerson = AppState.state.people.find(p => p.id === AppState.currentUserId && !p.deletedAt);
-        if (!currentPerson && savedOwner.ownerId) {
-          const storedOwner = AppState.state.people.find(p => p.id === savedOwner.ownerId && !p.deletedAt && (p.isOwner || p.isSuperAdmin));
-          if (storedOwner && !String(AppState.currentUserId).startsWith("U")) {
-            AppState.currentUserId = storedOwner.id;
-          }
-        }
-      }
+      AppState.serverFlagsKnown = false;
+      AppState.serverIsOwner = false;
+      AppState.serverIsAdmin = false;
       rebuildAutoSlots();
     }
 
@@ -1819,7 +1848,15 @@
       const defaultStore = getStoresByArea(defaultArea)[0] || "";
 
       if (!AppState.currentUserId) {
-        AppState.currentUserId = getOrCreateDeviceUserId();
+        // 未認証の間は、状態に保存されない一時的な表示用オブジェクトを返す。
+        // 仮IDを作って名簿に登録することはしない。
+        return {
+          id: "", name: AppState.lineDisplayName || "", role: "newcomer",
+          area: defaultArea, store: defaultStore, gender: "", uniformSize: "",
+          age: "", lineWorksId: "", hiredAt: today(), experience: "developing",
+          active: true, isAdmin: false, isOwner: false, isSuperAdmin: false,
+          trainerEnabled: false, online: true, deletedAt: null, _transient: true
+        };
       }
 
       let p = AppState.state.people.find(x => x.id === AppState.currentUserId && !x.deletedAt);
@@ -1890,35 +1927,24 @@
 
     async function promptOwnerElevation() {
       if (!AppState.currentUserId) {
-        AppState.currentUserId = getOrCreateDeviceUserId();
+        notify("LINEログインが必要です。LINEアプリから開き直してください。", true);
+        return;
       }
       const me = getCurrentPerson(true);
-      if (me.isOwner || me.isSuperAdmin) {
-        saveOwnerSession(me.id, me.name);
+      if (!me || me._transient) {
+        notify("LINEログインが必要です。LINEアプリから開き直してください。", true);
+        return;
+      }
+      if (me.isOwner || me.isSuperAdmin || AppState.serverIsOwner) {
         notify("👑 すでにオーナー権限を取得済みです。");
         render();
         return;
       }
       const pass = prompt("オーナー専用パスワードを入力してください：");
       if (pass === null) return;
-      if (pass.trim() !== OWNER_MASTER_PASS) {
-        notify("❌ オーナーパスワードが正しくありません。", true);
-        return;
-      }
-
-      if (!me.name) {
-        me.name = AppState.lineDisplayName || "オーナー";
-      }
-      me.isOwner = true;
-      me.isSuperAdmin = true;
-      me.isAdmin = true;
-      if (me.role === "newcomer") me.role = "admin";
-      me.active = true;
-      me.deletedAt = null;
-      AppState.isAdminPinVerified = true;
-      AppState.isTrainerPinVerified = true;
-
-      addLog(`「${me.name}」がオーナー認証によりオーナー権限（👑）を取得しスタッフマスタへ保存しました`);
+      // パスワードは画面側で比較しない。判定はサーバーのみが行う。
+      // 既存データがある場合はサーバー側の保存状態を土台にするため、
+      // 画面側で自分にオーナーフラグを付けない。
       const res = await syncWithGAS("claimOwner", {
         actorId: me.id,
         ownerPass: pass.trim(),
@@ -1926,17 +1952,14 @@
       });
 
       if (!res || res.ok === false) {
-        notify("⚠️ スプレッドシートへのオーナー保存に失敗しました: " + (res?.error || "通信エラー"), true);
+        notify("⚠️ オーナー認証に失敗しました: " + (res?.error || "通信エラー"), true);
         return;
       }
 
-      saveOwnerSession(me.id, me.name);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(AppState.state));
-      } catch (e) { }
-
+      const fetched = await fetchLatestFromGAS(true);
+      if (fetched) applyAutoRoleRouting();
       render();
-      notify("👑 オーナー権限を取得し、スタッフ管理へ「👑 オーナー」として自動保存しました！");
+      notify("👑 オーナー権限を取得し、スタッフ管理へ「👑 オーナー」として保存しました！");
     }
 
     function storeOptionsHtml(area, selectedStore = "") {
@@ -2794,7 +2817,7 @@
           <div class="section-title">
             <h2>新人共有スプレッドシート ＆ 通知・操作ログ</h2>
             <div class="small-actions">
-              <a class="btn secondary" href="${esc(sr.url || "https://docs.google.com/spreadsheets/")}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📊 共有シートを開く</a>
+              <a class="btn secondary" href="${esc(safeSheetUrl(sr.url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📊 共有シートを開く</a>
               <button type="button" class="btn" id="btn-resync-sheet">🔄 共有表を再反映</button>
             </div>
           </div>
@@ -2828,15 +2851,17 @@
                 <span class="tag tag-owner">オーナーのみ操作可</span>
               </div>
               <p class="hint">② TR日程提出ページと ③ 管理画面に入るためのPINコードをそれぞれ個別にいつでも変更できます（半角英数字4〜16桁）。保存後はスプレッドシートへ永続保存されます。</p>
+              ${AppState.pinChangeRequired ? '<p class="error"><strong>⚠️ PINの変更が必要です：</strong>以前のPINは平文で保存されていたため、ハッシュへ移行しました。すぐに新しいPINへ変更してください。</p>' : ""}
+              ${AppState.pinSet ? '<p class="hint">PINは設定済みです。現在のPINは画面に表示されません。</p>' : '<p class="hint">PINが未設定です。オーナーがここで設定してください。</p>'}
               <form id="pin-update-form">
                 <div class="row">
                   <div>
                     <label>② TR日程提出ページ用 PINコード</label>
-                    <input type="text" name="trainerPin" required minlength="4" maxlength="16" value="${esc(s.config.trainerPin || DEFAULT_TRAINER_PIN)}">
+                    <input type="password" name="trainerPin" required minlength="4" maxlength="16" value="" placeholder="変更する場合のみ入力（半角英数字4〜16文字）" autocomplete="new-password">
                   </div>
                   <div>
                     <label>③ 管理画面用 PINコード</label>
-                    <input type="text" name="adminPin" required minlength="4" maxlength="16" value="${esc(s.config.adminPin || DEFAULT_ADMIN_PIN)}">
+                    <input type="password" name="adminPin" required minlength="4" maxlength="16" value="" placeholder="変更する場合のみ入力（半角英数字4〜16文字）" autocomplete="new-password">
                   </div>
                 </div>
                 <button type="submit" class="btn full">PINコードを更新・保存する</button>
@@ -2976,7 +3001,7 @@
           <button type="button" class="quick-link-btn" data-jump-tab="calendar">📅 月間カレンダー集計</button>
           <button type="button" class="quick-link-btn" id="btn-add-slot">＋ 開催枠を手動追加</button>
           <button type="button" class="quick-link-btn" id="btn-export-csv">📥 月間CSV出力</button>
-          <a class="quick-link-btn" href="${esc(s.config.sharedRoster?.url || "https://docs.google.com/spreadsheets/")}" target="_blank" rel="noopener noreferrer">📊 新人共有シートを開く</a>
+          <a class="quick-link-btn" href="${esc(safeSheetUrl(s.config.sharedRoster?.url))}" target="_blank" rel="noopener noreferrer">📊 新人共有シートを開く</a>
         </div>
 
         <div class="tabs">
@@ -3815,6 +3840,21 @@
 
     // ==================== メイン描画オーケストレーター ====================
     function render() {
+      const mainEl = $("#main");
+      if (AppState.authRequired) {
+        $("#header-user-badge").textContent = "👤 ゲスト（LINEログインが必要です）";
+        if (mainEl) {
+          mainEl.innerHTML = `<section class="panel"><h2>LINEログインが必要です</h2><p>このアプリはLINEアプリから開いてください。ブラウザだけではデータは表示されません。LINEで開き直しても表示されない場合は、オーナーへ連絡してください。</p></section>`;
+        }
+        return;
+      }
+      if (AppState.isInitialAuthChecking && !AppState.authChecked) {
+        $("#header-user-badge").textContent = "👤 認証中…";
+        if (mainEl) {
+          mainEl.innerHTML = `<section class="panel"><h2>LINE認証中…</h2><p>しばらくお待ちください。</p></section>`;
+        }
+        return;
+      }
       const me = getCurrentPerson();
       const isOwner = isOwnerUser(me);
       const roleLabel = isOwner
@@ -3830,7 +3870,6 @@
         btn.classList.toggle("active", btn.dataset.role === AppState.role);
       });
 
-      const mainEl = $("#main");
       if (AppState.role === "newcomer") {
         mainEl.innerHTML = renderNewcomerView();
       } else if (AppState.role === "trainer") {
@@ -3845,10 +3884,10 @@
       const me = getCurrentPerson();
 
       if (nextRole === "trainer" && !AppState.isTrainerPinVerified && !isTrainerPerson(me) && !isAdminPerson(me) && !isOwnerUser(me)) {
-        const expectedTrPin = AppState.state.config.trainerPin || DEFAULT_TRAINER_PIN;
         const input = prompt("② TR日程提出ページ用のPINコードを入力してください:");
         if (input === null) return;
-        if (input !== expectedTrPin) {
+        const res = await syncWithGAS("verifyPin", {pinType: "trainer", pin: input});
+        if (!res || !res.ok) {
           notify("⚠️ TRページ用PINコードが正しくありません。", true);
           return;
         }
@@ -3857,10 +3896,10 @@
       }
 
       if (nextRole === "admin" && !AppState.isAdminPinVerified && !isAdminPerson(me) && !isOwnerUser(me)) {
-        const expectedAdminPin = AppState.state.config.adminPin || AppState.state.config.pin || DEFAULT_ADMIN_PIN;
         const input = prompt("③ 管理画面用のPINコードを入力してください:");
         if (input === null) return;
-        if (input !== expectedAdminPin) {
+        const res = await syncWithGAS("verifyPin", {pinType: "admin", pin: input});
+        if (!res || !res.ok) {
           notify("⚠️ 管理画面用PINコードが正しくありません。", true);
           return;
         }
@@ -4230,7 +4269,8 @@
           }
           const f = new FormData(e.target);
           if (!AppState.currentUserId) {
-            AppState.currentUserId = getOrCreateDeviceUserId();
+            notify("LINEログインが必要です。LINEアプリから開き直してください。", true);
+            return;
           }
           const me = getCurrentPerson(true);
           me.name = f.get("name").trim();
@@ -4264,7 +4304,8 @@
           }
           const f = new FormData(e.target);
           if (!AppState.currentUserId) {
-            AppState.currentUserId = getOrCreateDeviceUserId();
+            notify("LINEログインが必要です。LINEアプリから開き直してください。", true);
+            return;
           }
           const me = getCurrentPerson(true);
           me.name = f.get("name").trim();
@@ -4300,22 +4341,22 @@
             notify("⚠️ PINコードは4文字以上で設定してください。", true);
             return;
           }
+          if (!/^[A-Za-z0-9]+$/.test(nextTrainerPin) || !/^[A-Za-z0-9]+$/.test(nextAdminPin)) {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = "PINコードを更新・保存する";
+            }
+            notify("⚠️ PINコードは半角英数字で設定してください。", true);
+            return;
+          }
 
-        // 操作者自身がスタッフマスタ上で確実にオーナーになっていることを保証
+          // PINは平文で状態に保存しない。サーバーがハッシュ化して保存する。
           const me = getCurrentPerson(true);
-          me.isOwner = true;
-          me.isSuperAdmin = true;
-          me.isAdmin = true;
-          if (!me.name) me.name = AppState.lineDisplayName || "オーナー";
-          saveOwnerSession(me.id, me.name);
-
-          AppState.state.config.trainerPin = nextTrainerPin;
-          AppState.state.config.adminPin = nextAdminPin;
-          AppState.state.config.pin = nextAdminPin;
           addLog(`オーナー（${me.name}）がTR用PIN・管理者用PINを再設定しました`);
 
-          const syncRes = await persistLocal(true);
+          const syncRes = await syncWithGAS("updatePins", {trainerPin: nextTrainerPin, adminPin: nextAdminPin});
           if (syncRes && syncRes.ok) {
+            await fetchLatestFromGAS(true);
             notify("✅ TRページ用PIN・管理画面用PINを再設定し、スプレッドシートへ永続保存しました。");
           } else {
             notify("⚠️ PINコードの保存エラー: " + (syncRes?.error || "通信を確認してください"), true);
@@ -4348,11 +4389,7 @@
 
           // 操作者自身がスタッフマスタ上で確実にオーナーになっていることを保証（2回目は const を外す）
           const meOp = getCurrentPerson(true);
-          meOp.isOwner = true;
-          meOp.isSuperAdmin = true;
-          meOp.isAdmin = true;
           if (!meOp.name) meOp.name = AppState.lineDisplayName || "オーナー";
-          saveOwnerSession(meOp.id, meOp.name);
 
           if (!AppState.state.config.operating) {
             AppState.state.config.operating = operatingDefaults();
@@ -4380,7 +4417,7 @@
           syncDraftCalendarFromState();
 
           rebuildAutoSlots();
-          addLog(`オーナー（${me.name}）が各種設定を更新し、受付フェーズを ${monthLabel(nextOpen.month)} ${nextOpen.half === 1 ? "前半" : "後半"}（期限:${submissionDeadline(nextOpen.month, nextOpen.half, op)}）に反映しました`);
+          addLog(`オーナー（${meOp.name}）が各種設定を更新し、受付フェーズを ${monthLabel(nextOpen.month)} ${nextOpen.half === 1 ? "前半" : "後半"}（期限:${submissionDeadline(nextOpen.month, nextOpen.half, op)}）に反映しました`);
 
           const syncRes = await persistLocal(true);
           if (syncRes && syncRes.ok) {
@@ -4427,10 +4464,6 @@
             return;
           }
           const me = getCurrentPerson(true);
-          me.isOwner = true;
-          me.isSuperAdmin = true;
-          me.isAdmin = true;
-          saveOwnerSession(me.id, me.name);
 
           AppState.state.config.operating.isLocked = t.checked;
           addLog(`オーナーによりTR提出ロックが「${t.checked ? "ON（締切）" : "OFF（受付中）"}」に変更されました`);
@@ -4449,7 +4482,7 @@
     }
 
     async function initApp() {
-      // 1. まず手元のキャッシュデータで0.1秒で画面を即時表示する
+      // まず手元のキャッシュで画面を表示するが、認証が済むまでは内容を出さない。
       loadCachedStateFast();
       const initialPeriod = detectNextOpenPeriod(operatingOf());
       AppState.month = initialPeriod.month;
@@ -4460,29 +4493,43 @@
       }
       render();
 
-      // 2. 裏側（バックグラウンド）でLINEログイン確認とスプレッドシート最新同期を実行
+      // LINEログイン確認とスプレッドシート最新同期を実行する。
+      // 旧版の「保存済みオーナーセッションでログインを迂回」は廃止した。
       (async () => {
         try {
-          if (window.liff && MY_LIFF_ID) {
-            await liff.init({liffId: MY_LIFF_ID});
-            if (!IS_DEV_MODE && !liff.isLoggedIn()) {
-              const savedOwner = getSavedOwnerSession();
-              if (!savedOwner || !savedOwner.verified) {
-                liff.login();
-                return;
-              }
-            }
-            if (liff.isLoggedIn()) {
-              const profile = await liff.getProfile();
-              AppState.currentUserId = profile.userId;
-              AppState.lineDisplayName = profile.displayName || "";
-            }
+          if (!window.liff || !MY_LIFF_ID) {
+            AppState.authRequired = true;
+            AppState.isInitialAuthChecking = false;
+            render();
+            notify("LINEアプリから開いてください。", true);
+            return;
           }
+          await liff.init({liffId: MY_LIFF_ID});
+          if (!liff.isLoggedIn()) {
+            liff.login();
+            return;
+          }
+          const profile = await liff.getProfile();
+          AppState.currentUserId = profile.userId;
+          AppState.lineDisplayName = profile.displayName || "";
+          const token = await getLineIdToken();
+          if (!token) {
+            AppState.authRequired = true;
+            AppState.isInitialAuthChecking = false;
+            render();
+            notify("LINEログインが必要です。LINEアプリから開き直してください。", true);
+            return;
+          }
+          AppState.authChecked = true;
         } catch (err) {
           console.warn("LIFF初期化スキップ:", err);
+          AppState.authRequired = true;
+          AppState.isInitialAuthChecking = false;
+          render();
+          notify("LINE認証に失敗しました。LINEアプリから開き直してください。", true);
+          return;
         }
 
-        // GASから最新の設定・名簿データを取得してから期限・フェーズ・ロール判定を実行
         const fetched = await fetchLatestFromGAS(true);
         if (fetched) {
           const syncedPeriod = detectNextOpenPeriod(operatingOf());
@@ -4503,11 +4550,12 @@
         render();
       })();
 
-      // 3. 30秒ごとのバックグラウンド自動同期
+      // 30秒ごとのバックグラウンド自動同期（未認証の間は行わない）
       if (!window.__bgSyncStarted) {
         window.__bgSyncStarted = true;
         setInterval(async () => {
           if (document.hidden) return;
+          if (AppState.authRequired) return;
           const dlg = $("#dialog");
           const timeModal = $("#timeSelectModal");
           if ((dlg && dlg.open) || (timeModal && timeModal.open)) return;
