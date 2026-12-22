@@ -1158,7 +1158,7 @@
     // PIN はサーバー側でハッシュのみを保存する。画面側の比較はしない。
     const IS_DEV_MODE = false;
     const MY_LIFF_ID = "2012530587-COmH7suN";
-    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbzfr6qHgNsDS5F269vDvbvkr2s6v2njch_aFtbUGuN-v3or-f1FAFZKjbHag-pDaLc/exec";
+    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbz-e6OTwKN8HePM0vZKVM20ucZQmR98El9JFh_0uW4WF_0wwaxjl50VK8D5jBcsIw6P/exec";
     const VENUE_MAP_URL = "https://x.gd/FFibO";
     const STORAGE_KEY = "gcd_merged_training_state_v2";
     // IDトークンはメモリ内のみに保持し、localStorage には保存しない。
@@ -1229,6 +1229,7 @@
       delete st.config.trainerPin;
       delete st.config.pin;
       delete st.config.pinHashes;
+      delete st.config.pinMeta;
     }
 
     function safeSheetUrl(url) {
@@ -1431,6 +1432,7 @@
       serverFlagsKnown: false,
       pinSet: false,
       pinChangeRequired: false,
+      pinMeta: null,
       pendingNotifications: [],
       newcomerSaveFeedback: "",
       trSaveFeedback: "",
@@ -1643,6 +1645,8 @@
       if (typeof json.serverIsAdmin === "boolean") { AppState.serverIsAdmin = json.serverIsAdmin; AppState.serverFlagsKnown = true; }
       if (typeof json.pinSet === "boolean") AppState.pinSet = json.pinSet;
       if (typeof json.pinChangeRequired === "boolean") AppState.pinChangeRequired = json.pinChangeRequired;
+      if (json.pinMeta && typeof json.pinMeta === "object") AppState.pinMeta = json.pinMeta;
+      if (json.serverIsOwner === false) AppState.pinMeta = null;
       if (json.currentUserId) AppState.currentUserId = json.currentUserId;
       if (json.revision && AppState.state) AppState.state.revision = json.revision;
     }
@@ -1674,17 +1678,38 @@
       clearTimeout(__syncDebounceTimer);
       if (immediate) {
         const pending = [...AppState.pendingNotifications];
-        const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending});
+        const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending, baseRevision: Number(AppState.state?.revision || 0)});
         if (res && res.ok) AppState.pendingNotifications.splice(0, pending.length);
         return res;
       } else {
         __syncDebounceTimer = setTimeout(async () => {
           const pending = [...AppState.pendingNotifications];
-          const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending});
+          const res = await syncWithGAS("syncAll", {actorId: AppState.currentUserId, state: AppState.state, notifications: pending, baseRevision: Number(AppState.state?.revision || 0)});
           if (res && res.ok) AppState.pendingNotifications.splice(0, pending.length);
         }, 350);
         return {ok: true, queued: true};
       }
+    }
+
+    // プラスアルファ: プロフィールは全体送信せず、本人の1件だけ更新する。
+    // 旧GASが未対応の場合は、最新取得→自分の変更を当て直してから従来保存する
+    // （古い全体データをそのまま送らない）。
+    async function saveOwnProfile(profile, logMessage) {
+      const res = await syncWithGAS("updateProfile", {profile, logMessage: logMessage || ""});
+      if (res && res.ok) {
+        await fetchLatestFromGAS(true);
+        return res;
+      }
+      if (res && /未対応のアクション/.test(String(res.error || ""))) {
+        const fetched = await fetchLatestFromGAS(true);
+        if (!fetched) return res;
+        const me = getCurrentPerson(true);
+        Object.assign(me, profile);
+        me.updatedAt = new Date().toISOString();
+        if (logMessage) addLog(logMessage);
+        return persistLocal(true);
+      }
+      return res;
     }
 
     async function syncWithGAS(action, payload = {}) {
@@ -2596,6 +2621,8 @@
       if (activeTRs.length < 2) alerts.push("有効なTRを2名以上登録してください。");
       if (veteranTRs.length < c.minVeterans) alerts.push(`必要人数（${c.minVeterans}名以上）のベテランTRを登録してください。`);
 
+      // プラスアルファ: 各種設定はオーナーのみ閲覧。一般管理者にはタブを出さない。
+      if (!isOwner && AppState.tab === "settings") AppState.tab = "bookings";
       const adminTabs = [
         ["bookings", "📋 研修予定・進捗"],
         ["calendar", "📅 カレンダー・集計"],
@@ -2605,7 +2632,7 @@
         ["people", "👥 スタッフ管理"],
         ["stores", "🏪 店舗管理"],
         ["events", "🔔 通知・共有表"],
-        ["settings", "⚙️ 各種設定"]
+        ...(isOwner ? [["settings", "⚙️ 各種設定"]] : [])
       ];
 
       let body = "";
@@ -2821,7 +2848,7 @@
           <div class="section-title">
             <h2>新人共有スプレッドシート ＆ 通知・操作ログ</h2>
             <div class="small-actions">
-              <a class="btn secondary" href="${esc(safeSheetUrl(sr.url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📊 共有シートを開く</a>
+              ${isOwner ? `<a class="btn secondary" href="${esc(safeSheetUrl(sr.url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📊 共有シートを開く</a>` : '<span class="hint">共有シートURLはオーナーのみ閲覧できます</span>'}
               <button type="button" class="btn" id="btn-resync-sheet">🔄 共有表を再反映</button>
             </div>
           </div>
@@ -2855,17 +2882,37 @@
                 <span class="tag tag-owner">オーナーのみ操作可</span>
               </div>
               <p class="hint">② TR日程提出ページと ③ 管理画面に入るためのPINコードをそれぞれ個別にいつでも変更できます（半角英数字4〜16桁）。保存後はスプレッドシートへ永続保存されます。</p>
+              <p class="hint">現在のPINは安全のためハッシュ化して保存されており、画面に表示することはできません。PINを忘れた場合は、現在のPINなしでオーナーがここから新しいPINに再設定できます（片方だけの変更もできます。空欄のPINは現状維持されます）。</p>
               ${AppState.pinChangeRequired ? '<p class="error"><strong>⚠️ PINの変更が必要です：</strong>以前のPINは平文で保存されていたため、ハッシュへ移行しました。すぐに新しいPINへ変更してください。</p>' : ""}
-              ${AppState.pinSet ? '<p class="hint">PINは設定済みです。現在のPINは画面に表示されません。</p>' : '<p class="hint">PINが未設定です。オーナーがここで設定してください。</p>'}
-              <form id="pin-update-form">
+              <p class="hint">
+                ② TRページ用PIN：${AppState.pinMeta?.trainer?.set ? "設定済み" : (AppState.pinSet ? "設定済み（詳細は再読み込みで表示）" : "未設定")}${AppState.pinMeta?.trainer?.updatedAt ? `（最終変更：${esc(new Date(AppState.pinMeta.trainer.updatedAt).toLocaleString("ja-JP", {timeZone: "Asia/Tokyo"}))}）` : ""}<br>
+                ③ 管理画面用PIN：${AppState.pinMeta?.admin?.set ? "設定済み" : (AppState.pinSet ? "設定済み（詳細は再読み込みで表示）" : "未設定")}${AppState.pinMeta?.admin?.updatedAt ? `（最終変更：${esc(new Date(AppState.pinMeta.admin.updatedAt).toLocaleString("ja-JP", {timeZone: "Asia/Tokyo"}))}）` : ""}
+              </p>
+              <form id="pin-verify-form">
                 <div class="row">
                   <div>
-                    <label>② TR日程提出ページ用 PINコード</label>
-                    <input type="password" name="trainerPin" required minlength="4" maxlength="16" value="" placeholder="変更する場合のみ入力（半角英数字4〜16文字）" autocomplete="new-password">
+                    <label>PIN照合（合っているかだけ確認）</label>
+                    <select name="pinType">
+                      <option value="trainer">② TR日程提出ページ用</option>
+                      <option value="admin">③ 管理画面用</option>
+                    </select>
                   </div>
                   <div>
-                    <label>③ 管理画面用 PINコード</label>
-                    <input type="password" name="adminPin" required minlength="4" maxlength="16" value="" placeholder="変更する場合のみ入力（半角英数字4〜16文字）" autocomplete="new-password">
+                    <label>確認したいPIN</label>
+                    <input type="password" name="pin" minlength="4" maxlength="16" value="" placeholder="PINを入力" autocomplete="off">
+                  </div>
+                </div>
+                <button type="submit" class="btn secondary full">PINが合っているか確認する</button>
+              </form>
+              <form id="pin-update-form" style="margin-top:16px;">
+                <div class="row">
+                  <div>
+                    <label>② TR日程提出ページ用 PINコード（変更する場合のみ）</label>
+                    <input type="password" name="trainerPin" minlength="4" maxlength="16" value="" placeholder="空欄＝現状維持（半角英数字4〜16文字）" autocomplete="new-password">
+                  </div>
+                  <div>
+                    <label>③ 管理画面用 PINコード（変更する場合のみ）</label>
+                    <input type="password" name="adminPin" minlength="4" maxlength="16" value="" placeholder="空欄＝現状維持（半角英数字4〜16文字）" autocomplete="new-password">
                   </div>
                 </div>
                 <button type="submit" class="btn full">PINコードを更新・保存する</button>
@@ -3005,7 +3052,7 @@
           <button type="button" class="quick-link-btn" data-jump-tab="calendar">📅 月間カレンダー集計</button>
           <button type="button" class="quick-link-btn" id="btn-add-slot">＋ 開催枠を手動追加</button>
           <button type="button" class="quick-link-btn" id="btn-export-csv">📥 月間CSV出力</button>
-          <a class="quick-link-btn" href="${esc(safeSheetUrl(s.config.sharedRoster?.url))}" target="_blank" rel="noopener noreferrer">📊 新人共有シートを開く</a>
+          ${isOwner ? `<a class="quick-link-btn" href="${esc(safeSheetUrl(s.config.sharedRoster?.url))}" target="_blank" rel="noopener noreferrer">📊 新人共有シートを開く</a>` : ""}
         </div>
 
         <div class="tabs">
@@ -3197,6 +3244,7 @@
           s.location = location;
           s.trainerIds = trainerIds;
           s.manual = true;
+          s.updatedAt = new Date().toISOString();
 
           const checkedNewcomers = new Set(f.getAll("personIds"));
           AppState.state.bookings = AppState.state.bookings.filter(b => {
@@ -3237,7 +3285,8 @@
             trainerIds,
             cancelled: false,
             deletedAt: null,
-            manual: true
+            manual: true,
+            updatedAt: new Date().toISOString()
           });
           addLog(`手動で研修候補枠（${date} ${start}）を登録しました`);
         }
@@ -3258,6 +3307,7 @@
         }
         if (!confirm("この研修全体を取り消しますか？（関係する新人・TRへ通知されます）")) return;
         s.cancelled = true;
+        s.updatedAt = new Date().toISOString();
         const bookedIds = AppState.state.bookings.filter(b => b.slotId === s.id).map(b => b.personId);
         addLog(
           `研修枠（${s.date} ${s.start}）を中止しました`,
@@ -3279,6 +3329,7 @@
         }
         if (!confirm("通常一覧から削除しますか？（履歴データは保持されます）")) return;
         s.deletedAt = new Date().toISOString();
+        s.updatedAt = s.deletedAt;
         addLog(`研修枠（${s.date} ${s.start}）を一覧から削除しました（履歴保持）`);
         await persistLocal(true);
         $("#dialog").close();
@@ -3383,7 +3434,8 @@
           toId,
           reason: f.get("reason").trim(),
           status: "pending",
-          createdAt: new Date().toISOString()
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
         });
         addLog(
           `${me.name}さんが ${personName(toId)}さんへ交代を依頼しました（${slot.date} ${slot.start}）`,
@@ -3557,6 +3609,7 @@
 
         if (personId) {
           Object.assign(p, data);
+          p.updatedAt = new Date().toISOString();
           addLog(`スタッフ「${p.name}」の登録情報を更新しました`);
         } else {
           const newPerson = {
@@ -3565,6 +3618,7 @@
             hiredAt: today(),
             online: false,
             deletedAt: null,
+            updatedAt: new Date().toISOString(),
             ...data
           };
           AppState.state.people.push(newPerson);
@@ -3589,6 +3643,7 @@
         }
         if (!confirm(`「${p.name}」を管理画面から削除しますか？\n（スプレッドシートの「スタッフマスタ」や過去の研修履歴データはそのまま残ります）`)) return;
         p.deletedAt = new Date().toISOString();
+        p.updatedAt = p.deletedAt;
         p.active = false;
         AppState.selectedStaff.delete(p.id);
         addLog(`スタッフ「${p.name}」を管理画面から削除しました（スプレッドシートデータは保持）`);
@@ -3671,6 +3726,7 @@
           if (isOwner && f.get("isAdmin") !== "" && !(p.isOwner || p.isSuperAdmin)) {
             p.isAdmin = f.get("isAdmin") === "true";
           }
+          p.updatedAt = new Date().toISOString();
         });
         addLog(`スタッフ${ids.length}名を一括編集しました`);
         AppState.selectedStaff.clear();
@@ -3713,13 +3769,15 @@
           st.area = f.get("area");
           st.name = f.get("name").trim();
           st.active = f.has("active");
+          st.updatedAt = new Date().toISOString();
         } else {
           AppState.state.stores.push({
             id: "st-" + Date.now(),
             area: f.get("area"),
             name: f.get("name").trim(),
             active: f.has("active"),
-            deletedAt: null
+            deletedAt: null,
+            updatedAt: new Date().toISOString()
           });
         }
         const syncRes = await persistLocal(true);
@@ -3739,6 +3797,7 @@
         }
         if (!confirm(`店舗「${st.name}」を削除しますか？（所属スタッフと履歴は保持されます）`)) return;
         st.deletedAt = new Date().toISOString();
+        st.updatedAt = st.deletedAt;
         await persistLocal(true);
         $("#dialog").close();
         notify("✅ 店舗を削除し、スプレッドシートへ反映しました。");
@@ -3798,6 +3857,7 @@
         AppState.state.slots = AppState.state.slots.filter(s => s.date >= cutoffStr);
         AppState.state.bookings = AppState.state.bookings.filter(b => !oldSlotIds.has(b.slotId));
         AppState.state.config.cleanup.lastCompletedAt = new Date().toISOString();
+        AppState.state.config.cleanup.cutoffDate = cutoffStr;
         addLog(`6か月超の完了・取消履歴（${oldSlots.length}件）を「研修履歴」シートへ退避後、クリーニング整理しました`);
         await persistLocal(true);
         $("#dialog").close();
@@ -4086,7 +4146,8 @@
             half: AppState.workflowHalf,
             entries,
             hopeNote,
-            revision: (idx >= 0 ? AppState.state.availability[idx].revision : 0) + 1
+            revision: (idx >= 0 ? AppState.state.availability[idx].revision : 0) + 1,
+            updatedAt: new Date().toISOString()
           };
           if (idx >= 0) AppState.state.availability[idx] = record;
           else AppState.state.availability.push(record);
@@ -4129,6 +4190,8 @@
               slot.trainerIds = slot.trainerIds.map(id => id === swap.fromId ? swap.toId : id);
             }
             swap.status = "accepted";
+            swap.updatedAt = new Date().toISOString();
+            if (slot) slot.updatedAt = swap.updatedAt;
             addLog(
               `TR交代が承諾・確定しました（${personName(swap.fromId)} → ${personName(swap.toId)}）`,
               "関係者",
@@ -4140,6 +4203,7 @@
             notify("✅ 交代を承諾し、担当TRを更新・保存しました。");
           } else if (ans === "decline") {
             swap.status = "declined";
+            swap.updatedAt = new Date().toISOString();
             addLog(
               `${personName(swap.toId)}さんが交代依頼を辞退しました（管理者へ要再調整通知）`,
               "依頼元TR・管理者",
@@ -4151,6 +4215,7 @@
             notify("交代依頼を辞退しました。");
           } else if (ans === "cancel") {
             swap.status = "cancelled";
+            swap.updatedAt = new Date().toISOString();
             await persistLocal(true);
             notify("交代依頼を取り消しました。");
           }
@@ -4230,6 +4295,7 @@
           if (st) {
             st.deletedAt = null;
             st.active = true;
+            st.updatedAt = new Date().toISOString();
             await persistLocal(true);
             notify("✅ 店舗を復元し、スプレッドシートへ反映しました。");
             render();
@@ -4239,7 +4305,7 @@
         if (target.id === "btn-resync-sheet") {
           target.disabled = true;
           target.textContent = "⏳ スプレッドシートへ反映中...";
-          const res = await syncWithGAS("resyncRoster", {state: AppState.state});
+          const res = await syncWithGAS("resyncRoster", {state: AppState.state, baseRevision: Number(AppState.state?.revision || 0)});
           target.disabled = false;
           target.textContent = "🔄 共有表を再反映";
           if (res && res.ok) {
@@ -4277,19 +4343,21 @@
             return;
           }
           const me = getCurrentPerson(true);
-          me.name = f.get("name").trim();
-          me.area = f.get("area");
-          me.store = f.get("store") || "";
-          me.gender = f.get("gender");
-          me.uniformSize = f.get("uniformSize");
-          me.age = f.get("age");
-          me.lineWorksId = f.get("lineWorksId").trim();
+          const profile = {
+            name: f.get("name").trim(),
+            area: f.get("area"),
+            store: f.get("store") || "",
+            gender: f.get("gender"),
+            uniformSize: f.get("uniformSize"),
+            age: f.get("age"),
+            lineWorksId: f.get("lineWorksId").trim()
+          };
           if (!isTrainerPerson(me) && !isAdminPerson(me)) {
-            me.role = "newcomer";
+            profile.role = "newcomer";
           }
-
-          addLog(`新人「${me.name}」のプロフィール（${me.area} / ${me.store} / 制服:${me.uniformSize}）を保存しました`);
-          const syncRes = await persistLocal(true);
+          Object.assign(me, profile);
+          me.updatedAt = new Date().toISOString();
+          const syncRes = await saveOwnProfile(profile, `新人「${me.name}」のプロフィール（${me.area} / ${me.store} / 制服:${me.uniformSize}）を保存しました`);
           if (syncRes && syncRes.ok) {
             AppState.newcomerSaveFeedback = `保存完了！（${nowTimeStr()} スプレッドシート反映済 ／ ${me.name}・${me.area}（${me.store}）・制服${me.uniformSize}）`;
             notify("✅ 保存完了！スプレッドシートへ反映しました。下の候補日から予約してください。");
@@ -4312,17 +4380,38 @@
             return;
           }
           const me = getCurrentPerson(true);
-          me.name = f.get("name").trim();
-          me.area = f.get("area");
-          me.store = f.get("store") || "";
-          if (me.role === "newcomer") me.role = "trainer";
-          const syncRes = await persistLocal(true);
+          const profile = {
+            name: f.get("name").trim(),
+            area: f.get("area"),
+            store: f.get("store") || ""
+          };
+          if (me.role === "newcomer") profile.role = "trainer";
+          Object.assign(me, profile);
+          me.updatedAt = new Date().toISOString();
+          const syncRes = await saveOwnProfile(profile, `TR「${me.name}」のプロフィールを保存しました`);
           if (syncRes && syncRes.ok) {
             notify("✅ TRプロフィールを保存し、スプレッドシートへ反映しました。");
           } else {
             notify("⚠️ スプレッドシートへの保存を確認してください。", true);
           }
           render();
+        } else if (e.target.id === "pin-verify-form") {
+          e.preventDefault();
+          if (!isOwnerUser()) {
+            notify("⚠️ PIN照合はオーナー権限のみ実行できます。", true);
+            return;
+          }
+          const f = new FormData(e.target);
+          const pinType = f.get("pinType");
+          const pin = String(f.get("pin") || "").trim();
+          if (!pin) {
+            notify("⚠️ 照合するPINを入力してください。", true);
+            return;
+          }
+          const res = await syncWithGAS("verifyPin", {pinType, pin});
+          const label = pinType === "admin" ? "③ 管理画面用PIN" : "② TR日程提出ページ用PIN";
+          if (res && res.ok) notify(`✅ ${label}は合っています。`);
+          else notify(`⚠️ ${label}は合っていません。`, true);
         } else if (e.target.id === "pin-update-form") {
           e.preventDefault();
           if (!isOwnerUser()) {
@@ -4337,31 +4426,26 @@
           const f = new FormData(e.target);
           const nextTrainerPin = String(f.get("trainerPin") || "").trim();
           const nextAdminPin = String(f.get("adminPin") || "").trim();
-          if (nextTrainerPin.length < 4 || nextAdminPin.length < 4) {
+          const pinInvalid = (nextTrainerPin && (nextTrainerPin.length < 4 || !/^[A-Za-z0-9]+$/.test(nextTrainerPin))) ||
+            (nextAdminPin && (nextAdminPin.length < 4 || !/^[A-Za-z0-9]+$/.test(nextAdminPin)));
+          if ((!nextTrainerPin && !nextAdminPin) || pinInvalid) {
             if (submitBtn) {
               submitBtn.disabled = false;
               submitBtn.textContent = "PINコードを更新・保存する";
             }
-            notify("⚠️ PINコードは4文字以上で設定してください。", true);
-            return;
-          }
-          if (!/^[A-Za-z0-9]+$/.test(nextTrainerPin) || !/^[A-Za-z0-9]+$/.test(nextAdminPin)) {
-            if (submitBtn) {
-              submitBtn.disabled = false;
-              submitBtn.textContent = "PINコードを更新・保存する";
-            }
-            notify("⚠️ PINコードは半角英数字で設定してください。", true);
+            notify(!nextTrainerPin && !nextAdminPin
+              ? "⚠️ 変更するPINを入力してください（空欄は現状維持です）。"
+              : "⚠️ PINコードは半角英数字4〜16文字で設定してください。", true);
             return;
           }
 
           // PINは平文で状態に保存しない。サーバーがハッシュ化して保存する。
-          const me = getCurrentPerson(true);
-          addLog(`オーナー（${me.name}）がTR用PIN・管理者用PINを再設定しました`);
-
+          // 空欄のPINは現状維持。忘れた場合も現在のPINなしで再設定できる。
           const syncRes = await syncWithGAS("updatePins", {trainerPin: nextTrainerPin, adminPin: nextAdminPin});
           if (syncRes && syncRes.ok) {
             await fetchLatestFromGAS(true);
-            notify("✅ TRページ用PIN・管理画面用PINを再設定し、スプレッドシートへ永続保存しました。");
+            const changed = [nextTrainerPin ? "TRページ用" : "", nextAdminPin ? "管理画面用" : ""].filter(Boolean).join("・");
+            notify(`✅ ${changed}PINを再設定し、スプレッドシートへ永続保存しました。`);
           } else {
             notify("⚠️ PINコードの保存エラー: " + (syncRes?.error || "通信を確認してください"), true);
           }
