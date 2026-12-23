@@ -1158,7 +1158,7 @@
     // PIN はサーバー側でハッシュのみを保存する。画面側の比較はしない。
     const IS_DEV_MODE = false;
     const MY_LIFF_ID = "2012530587-COmH7suN";
-    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbzfr6qHgNsDS5F269vDvbvkr2s6v2njch_aFtbUGuN-v3or-f1FAFZKjbHag-pDaLc/exec";
+    const GAS_API_URL = "https://script.google.com/macros/s/AKfycbz-e6OTwKN8HePM0vZKVM20ucZQmR98El9JFh_0uW4WF_0wwaxjl50VK8D5jBcsIw6P/exec";
     const VENUE_MAP_URL = "https://x.gd/FFibO";
     const STORAGE_KEY = "gcd_merged_training_state_v2";
     // IDトークンはメモリ内のみに保持し、localStorage には保存しない。
@@ -1492,12 +1492,21 @@
       return a.date === b.date && a.start < b.end && b.start < a.end;
     }
 
+    function pairDrawOf(month, state = AppState.state) {
+      return state?.config?.pairDrawByMonth?.[month] || null;
+    }
+    function isPairDrawClosed(month, state = AppState.state) {
+      return !!(pairDrawOf(month, state)?.closedAt);
+    }
+
     function isSlotEligible(slot, now = Date.now()) {
       const s = AppState.state;
       const c = operatingOf(s);
       if (!slot || slot.cancelled || slot.deletedAt) return false;
       if (!c.starts.includes(slot.start)) return false;
       if (new Set(slot.trainerIds).size !== 2) return false;
+      // 自動枠は管理者が締め切ってペアを決めるまで予約できない。
+      if (!slot.manual && !isPairDrawClosed(String(slot.date || "").slice(0, 7), s)) return false;
       if (now > bookingCutoff(slot, c)) return false;
       const ts = slot.trainerIds.map(id => s.people.find(p => p.id === id && p.active && !p.deletedAt && isTrainerPerson(p)));
       if (ts.some(t => !t)) return false;
@@ -1512,93 +1521,163 @@
       );
     }
 
-    function rebuildAutoSlots() {
+    function rebuildAutoSlots(options = {}) {
       const s = AppState.state;
       const c = operatingOf(s);
       const activeTrainers = s.people.filter(p => isTrainerPerson(p) && p.active && !p.deletedAt);
+      const trainerById = new Map(activeTrainers.map(t => [t.id, t]));
+      const minVet = Math.max(1, Number(c.minVeterans || 1));
 
-      const lockedSlotKeys = new Set();
-      const busyTrainersByDateTime = new Map();
-
-      s.slots.forEach(slot => {
-        const hasBooking = s.bookings.some(b => b.slotId === slot.id);
-        if (hasBooking || slot.manual) {
-          const key = `${slot.date}|${slot.start}`;
-          lockedSlotKeys.add(key);
-          if (!busyTrainersByDateTime.has(key)) busyTrainersByDateTime.set(key, new Set());
-          slot.trainerIds.forEach(tid => busyTrainersByDateTime.get(key).add(tid));
-        }
-      });
-
-      s.slots = s.slots.filter(slot => s.bookings.some(b => b.slotId === slot.id) || slot.manual);
-
-      const dateTimeMap = new Map();
+      // まず「誰が・いつ出られるか」を集める
+      const availMap = new Map();
       (s.availability || []).forEach(av => {
-        const trainer = activeTrainers.find(t => t.id === av.personId);
-        if (!trainer) return;
+        if (!trainerById.has(av.personId)) return;
         (av.entries || []).forEach(ent => {
           const validStarts = ent.isAllDay ? [...c.starts] : (ent.starts || []);
           validStarts.forEach(startTime => {
             if (!c.starts.includes(startTime)) return;
             const key = `${ent.date}|${startTime}`;
-            if (busyTrainersByDateTime.get(key)?.has(trainer.id)) return;
-            if (!dateTimeMap.has(key)) dateTimeMap.set(key, new Set());
-            dateTimeMap.get(key).add(trainer.id);
+            if (!availMap.has(key)) availMap.set(key, new Set());
+            availMap.get(key).add(av.personId);
           });
         });
       });
 
-      dateTimeMap.forEach((trainerIdSet, key) => {
+      const lockedSlotKeys = new Set();
+      const busyTrainersByDateTime = new Map();
+      const markBusy = slot => {
+        const key = `${slot.date}|${slot.start}`;
+        lockedSlotKeys.add(key);
+        if (!busyTrainersByDateTime.has(key)) busyTrainersByDateTime.set(key, new Set());
+        slot.trainerIds.forEach(tid => busyTrainersByDateTime.get(key).add(tid));
+      };
+
+      // 予約済み・手動枠はそのまま残す
+      const kept = [];
+      s.slots.forEach(slot => {
+        const hasBooking = s.bookings.some(b => b.slotId === slot.id);
+        if (hasBooking || slot.manual) { kept.push(slot); markBusy(slot); }
+      });
+
+      // 予約変更などで空いた自動枠も、担当TRがその日時に出られる間は
+      // 同じペアのまま残す（開くたびにペアが変わるのを防ぐ）。
+      // 担当が出られなくなった枠だけ落として、後で作り直す。
+      s.slots.forEach(slot => {
+        if (kept.includes(slot) || slot.cancelled || slot.deletedAt) return;
+        // 締め切り前の月はペア未決定。予約なし自動枠は残さない。
+        if (!isPairDrawClosed(String(slot.date || "").slice(0, 7), s)) return;
+        const key = `${slot.date}|${slot.start}`;
+        if (lockedSlotKeys.has(key)) return;
+        const avail = availMap.get(key);
+        if (!avail) return;
+        const ids = Array.isArray(slot.trainerIds) ? slot.trainerIds : [];
+        if (new Set(ids).size !== 2) return;
+        if (!ids.every(id => avail.has(id))) return;
+        if (ids.filter(id => trainerById.get(id)?.experience === "veteran").length < minVet) return;
+        kept.push(slot);
+        markBusy(slot);
+      });
+      s.slots = kept;
+
+      // 担当回数の偏りを減らすため、今ある枠の担当回数とペア回数を数える
+      const loadCount = new Map(); // "月|TRid" -> 回数
+      const pairCount = new Map(); // "idA|idB"（並び替え済み） -> 回数
+      const pairKey = ids => [...ids].sort().join("|");
+      const addCounts = slot => {
+        const ym = String(slot.date || "").slice(0, 7);
+        (slot.trainerIds || []).forEach(id => {
+          const k = `${ym}|${id}`;
+          loadCount.set(k, (loadCount.get(k) || 0) + 1);
+        });
+        if ((slot.trainerIds || []).length === 2) {
+          const k = pairKey(slot.trainerIds);
+          pairCount.set(k, (pairCount.get(k) || 0) + 1);
+        }
+      };
+      s.slots.forEach(addCounts);
+      const loadOf = (ym, id) => loadCount.get(`${ym}|${id}`) || 0;
+
+      // 空いている日時ごとに1枠だけ作る（同じ時刻・同じ会場に複数作らない）。
+      // 担当回数が少ない人を優先し、同点のときだけランダムに選ぶ。
+      // 同じペアの繰り返しも避ける。
+      const keys = Array.from(availMap.keys()).sort();
+      keys.forEach(key => {
         if (lockedSlotKeys.has(key)) return;
         const [date, start] = key.split("|");
-        const ids = Array.from(trainerIdSet);
+        // 締め切り済みの月だけペアを決める（提出済みTRが対象）。
+        if (!isPairDrawClosed(date.slice(0, 7), s)) return;
+        const ym = date.slice(0, 7);
+        const busy = busyTrainersByDateTime.get(key) || new Set();
+        const ids = Array.from(availMap.get(key)).filter(id => !busy.has(id));
         if (ids.length < 2) return;
 
-        const minVet = Math.max(1, Number(c.minVeterans || 1));
+        const byLoad = arr => shuffleArray(arr).sort((a, b) => loadOf(ym, a) - loadOf(ym, b));
+        const veterans = byLoad(ids.filter(id => trainerById.get(id)?.experience === "veteran"));
+        if (veterans.length < minVet) return;
+        const picked = veterans.slice(0, minVet);
+        const rest = ids.filter(id => !picked.includes(id));
+        if (picked.length + rest.length < 2) return;
+        while (picked.length < 2) {
+          const avoid = options.avoidPairs?.get(key) || "";
+          const partners = shuffleArray(rest).sort((a, b) => {
+            const pa = Math.max(...picked.map(id => pairCount.get(pairKey([id, a])) || 0)) + (avoid && pairKey([...picked, a]) === avoid ? 100 : 0);
+            const pb = Math.max(...picked.map(id => pairCount.get(pairKey([id, b])) || 0)) + (avoid && pairKey([...picked, b]) === avoid ? 100 : 0);
+            if (pa !== pb) return pa - pb;
+            return loadOf(ym, a) - loadOf(ym, b);
+          });
+          picked.push(partners[0]);
+        }
 
-        const shuffledVeterans = shuffleArray(
-          ids.filter(id => activeTrainers.find(t => t.id === id)?.experience === "veteran")
-        );
-        const shuffledBeginners = shuffleArray(
-          ids.filter(id => activeTrainers.find(t => t.id === id)?.experience !== "veteran")
-        );
+        const slot = {
+          id: `slot-auto-${date}-${start.replace(":", "")}`,
+          date,
+          start,
+          end: trainingEnd(start),
+          location: c.location,
+          trainerIds: picked,
+          cancelled: false,
+          deletedAt: null,
+          manual: false,
+          updatedAt: new Date().toISOString(),
+          fingerprint: "fp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6)
+        };
+        s.slots.push(slot);
+        markBusy(slot);
+        addCounts(slot);
+      });
+    }
 
-        let slotIndex = 0;
-        while (shuffledVeterans.length >= minVet && (shuffledVeterans.length + shuffledBeginners.length) >= 2) {
-          const picked = [];
-          for (let v = 0; v < minVet; v++) {
-            picked.push(shuffledVeterans.shift());
-          }
-          const remainingPool = shuffleArray([...shuffledVeterans, ...shuffledBeginners]);
-          while (picked.length < 2 && remainingPool.length > 0) {
-            const chosenId = remainingPool.shift();
-            picked.push(chosenId);
-            const vIdx = shuffledVeterans.indexOf(chosenId);
-            if (vIdx >= 0) shuffledVeterans.splice(vIdx, 1);
-            const bIdx = shuffledBeginners.indexOf(chosenId);
-            if (bIdx >= 0) shuffledBeginners.splice(bIdx, 1);
-          }
-
-          if (picked.length === 2) {
-            slotIndex++;
-            const suffix = slotIndex > 1 ? `-${slotIndex}` : "";
-            s.slots.push({
-              id: `slot-auto-${date}-${start.replace(":", "")}${suffix}`,
-              date,
-              start,
-              end: trainingEnd(start),
-              location: c.location,
-              trainerIds: picked,
-              cancelled: false,
-              deletedAt: null,
-              manual: false,
-              fingerprint: "fp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6)
-            });
-          } else {
-            break;
-          }
+    // 管理者が締め切った時点で提出済みのTRだけでペアを決める。
+    // 再抽選は予約なし自動枠だけが対象で、予約済み（確定）枠の担当は変えない。
+    // 締め切り後に提出したTRも、再抽選のときに含まれる。
+    async function drawPairsForMonth(month, isRedraw) {
+      const s = AppState.state;
+      if (!s.config) s.config = {};
+      if (!s.config.pairDrawByMonth) s.config.pairDrawByMonth = {};
+      const nowIso = new Date().toISOString();
+      const rec = s.config.pairDrawByMonth[month] || {};
+      if (!rec.closedAt) rec.closedAt = nowIso;
+      rec.lastDrawAt = nowIso;
+      rec.drawCount = Number(rec.drawCount || 0) + 1;
+      s.config.pairDrawByMonth[month] = rec;
+      const avoidPairs = new Map();
+      s.slots.forEach(slot => {
+        const hasBooking = s.bookings.some(b => b.slotId === slot.id);
+        if (!slot.manual && !hasBooking && String(slot.date || "").startsWith(month) && (slot.trainerIds || []).length === 2) {
+          avoidPairs.set(slot.date + "|" + slot.start, [...slot.trainerIds].sort().join("|"));
         }
       });
+      s.slots = s.slots.filter(slot => {
+        const hasBooking = s.bookings.some(b => b.slotId === slot.id);
+        return slot.manual || hasBooking || !String(slot.date || "").startsWith(month);
+      });
+      rebuildAutoSlots({avoidPairs});
+      const decided = s.slots.filter(slot => !slot.manual && String(slot.date || "").startsWith(month) && !slot.cancelled && !slot.deletedAt).length;
+      addLog(monthLabel(month) + "の候補枠ペアを" + (isRedraw ? "ランダムしなおし" : "締め切りして決定") + "しました（自動枠" + decided + "件、予約済み枠の担当は変更なし）");
+      const res = await persistLocal(true);
+      render();
+      if (res && res.ok) notify("✅ " + monthLabel(month) + "のペアを" + (isRedraw ? "しなおし" : "決定") + "しました（自動枠" + decided + "件）。予約済み枠の担当は変わっていません。");
+      else notify("⚠️ 保存に失敗しました。もう一度お試しください。", true);
     }
 
     // ==================== JS: LOGS, LINE NOTIFICATIONS & GAS SYNC ====================
@@ -2044,11 +2123,12 @@
         : null;
       const eligible = isSlotEligible(s);
 
-      let statusLabel = "TR 2名確定（ベテラン入）";
+      const pairDecided = s.manual || count > 0 || isPairDrawClosed(String(s.date || "").slice(0, 7));
+      let statusLabel = pairDecided ? "TR 2名確定（ベテラン入）" : "ペア未決定（締め切り前）";
       if (s.cancelled) statusLabel = "中止";
+      else if (mode === "summary" && count > 0) statusLabel = "新人予約あり・開催確定";
       else if (!eligible) statusLabel = "受付条件外 / 締切済";
       else if (mode === "summary" && count === 0) statusLabel = "新人画面に公開中（予約待ち）";
-      else if (mode === "summary" && count > 0) statusLabel = "新人予約あり・開催確定";
 
       let actionBtn = "";
       if (mode === "book") {
@@ -2069,7 +2149,9 @@
             <span class="pill">${statusLabel}</span>
             ${mode === "book" && daysFromHire !== null && daysFromHire >= 0 && daysFromHire <= c.targetDays ? `<span class="pill" style="background:#fff0df;color:#c96100;">採用から${c.targetDays}日以内推奨</span>` : ""}
             <div class="meta">会場：${esc(s.location)}（4時間）</div>
-            <div class="meta">担当TR：${s.trainerIds.map(id => esc(personName(id))).join(" / ")} ・ 予約新人：${count}名</div>
+            ${mode === "book"
+              ? `<div class="meta">担当TRは予約確定後に表示されます</div>`
+              : `<div class="meta">担当TR：${pairDecided ? s.trainerIds.map(id => esc(personName(id))).join(" / ") : "未決定"} ・ 予約新人：${count}名</div>`}
           </div>
           ${actionBtn}
         </div>
@@ -2187,13 +2269,13 @@
               <span class="count">${candidates.length}件の開催枠</span>
             </div>
             <p class="hint">
-              ※ベテラン1名以上を含むTR2名体制が揃った日程が自動で表示されます。同じ候補日に複数の新人が予約可能です。<br>
+              ※管理者が締め切って担当ペアを決めた日程だけが表示されます。公平のため、担当TRの名前は予約確定後に表示されます。同じ候補日に複数の新人が予約可能です。<br>
               ※予約締切：${c.bookingDaysBefore ? c.bookingDaysBefore + "日前" : "開催当日"} ${esc(c.bookingDeadline)}（開始時刻まで）
             </p>
             ${candidates.map(s => slotCardHtml(s, s.id === booking?.slotId, "book")).join("") || `
               <div class="empty">
                 現在 ${monthLabel(AppState.month)} に予約可能な開催候補がありません。<br>
-                TRの日程ペアが揃うと自動で表示されます。
+                管理者が締め切ってペアを決めると表示されます。
               </div>
             `}
             ${nextMonthCandidates.length > 0 ? `
@@ -2216,7 +2298,7 @@
                 <div class="notice">${reservedSlot.cancelled ? "⚠️ この研修は中止されました。別の候補日を選び直してください。" : "ステータス：" + esc(booking.status)}</div>
                 <p class="hint">現場研修（6日間）進捗：${(booking.fieldDays || []).length} / 6日完了</p>
               ` : '<p class="sub" style="margin-top:14px;">まだ予約は確定していません。<br>左の候補日から希望日を選んで「この日に予約する」を押してください。</p>'}
-              <p class="hint" style="margin-top:12px;">※同じ月の別候補日を選ぶと日程変更になります。</p>
+              <p class="hint" style="margin-top:12px;">※別の候補日を選ぶと日程変更になります。</p>
             </section>
 
             <section class="panel">
@@ -2361,7 +2443,18 @@
         !mySlots.some(s => s.date === ent.date)
       );
 
-      const assignedBookings = AppState.state.bookings.filter(b => mySlots.some(s => s.id === b.slotId));
+      // 参加新人情報は、今表示中の前半/後半だけでなく今後の担当研修すべてを出す
+      // （新人が別の半・別の月へ変更しても、担当TRの画面から消えないように）。
+      const assignedBookings = AppState.state.bookings
+        .filter(b => {
+          const s = AppState.state.slots.find(x => x.id === b.slotId);
+          return s && s.trainerIds.includes(me.id) && !s.cancelled && !s.deletedAt && s.date >= today();
+        })
+        .sort((a, b) => {
+          const sa = AppState.state.slots.find(x => x.id === a.slotId);
+          const sb = AppState.state.slots.find(x => x.id === b.slotId);
+          return String(sa?.date || "").localeCompare(String(sb?.date || "")) || String(sa?.start || "").localeCompare(String(sb?.start || ""));
+        });
 
       return `
         ${headerHtml("② TR 現場・研修日程提出")}
@@ -2462,7 +2555,7 @@
 
             <section class="panel">
               <h2>担当研修に参加する新人情報</h2>
-              <p class="hint">あなたが担当する研修の新人プロフィール（所属店舗・サイズ等）です。</p>
+              <p class="hint">今後あなたが担当する研修すべての新人プロフィール（所属店舗・サイズ等）です。</p>
               ${assignedBookings.map(b => {
         const p = AppState.state.people.find(x => x.id === b.personId);
         const s = AppState.state.slots.find(x => x.id === b.slotId);
@@ -2587,7 +2680,7 @@
             </div>
             <div>
               <h3 style="color:var(--orange-dark);">🟧 開催候補枠 ＆ 予約新人</h3>
-              ${daySlots.map(s => slotCardHtml(s, false, "admin")).join("") || '<p class="hint">この日の開催候補枠はまだありません（ベテラン1名以上を含むTR2名ペアが揃うと自動生成されます）。</p>'}
+              ${daySlots.map(s => slotCardHtml(s, false, "admin")).join("") || '<p class="hint">この日の開催候補枠はまだありません（締め切りしてペアを決めると表示されます）。</p>'}
             </div>
           </div>
         </div>
@@ -2698,13 +2791,27 @@
         const visibleSlots = monthSlots
           .filter(x => !x.deletedAt && (AppState.trainingHistory || !x.cancelled))
           .sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
+        const drawRec = pairDrawOf(AppState.month, s);
+        const fmtDrawTime = iso => iso ? new Date(iso).toLocaleString("ja-JP", {timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "-";
         body = `
           <div class="section-title">
-            <h2>開催候補枠（ランダムペア自動生成 ＆ 手動登録）</h2>
+            <h2>開催候補枠（締め切り後にペア決定 ＆ 手動登録）</h2>
             <button type="button" class="btn" id="btn-add-slot">＋ 手動で日時・TRを登録</button>
           </div>
+          <div class="notice">
+            ${drawRec?.closedAt
+              ? `✅ <strong>${monthLabel(AppState.month)}は締め切り済み</strong>（${fmtDrawTime(drawRec.closedAt)}／最終抽選 ${fmtDrawTime(drawRec.lastDrawAt)}／${Number(drawRec.drawCount || 0)}回）<br>
+                 締め切り後に提出したTRも、ランダムしなおすと含まれます。予約済み枠の担当TRは、しなおしても変わりません（変更はTR交代のみ）。`
+              : `⏳ <strong>${monthLabel(AppState.month)}はまだ締め切り前</strong>です。ペアは未決定で、新人画面にも候補日は出ません（提出済みTR ${submittedCount}名）。<br>
+                 「締め切りしてペアを決める」を押した時点で提出済みのTRだけで決めます。`}
+            <div class="small-actions" style="margin-top:10px;">
+              ${drawRec?.closedAt
+                ? `<button type="button" class="btn" id="btn-redraw-pairs">🎲 ランダムしなおす（予約なし枠だけ）</button>`
+                : `<button type="button" class="btn" id="btn-close-pair-draw">🔒 締め切りしてペアを決める</button>`}
+            </div>
+          </div>
           <label class="check"><input type="checkbox" id="chk-training-history" ${AppState.trainingHistory ? "checked" : ""}>中止済みの履歴も表示する</label>
-          ${visibleSlots.map(slot => slotCardHtml(slot, false, "admin")).join("") || '<div class="empty">開催候補枠がありません。TRが日程を提出するか、手動登録してください。</div>'}
+          ${visibleSlots.map(slot => slotCardHtml(slot, false, "admin")).join("") || '<div class="empty">開催候補枠がありません。TRの提出後に「締め切りしてペアを決める」を押すか、手動登録してください。</div>'}
         `;
       } else if (AppState.tab === "availability") {
         const unsubmittedTRs = activeTRs.filter(t => !submittedTRIds.has(t.id));
@@ -3097,7 +3204,19 @@
         return;
       }
 
-      const oldBooking = AppState.state.bookings.find(b => b.personId === personId && b.month === slot.date.slice(0, 7));
+      // 変更対象は「同じ月」だけでなく、今後の予約すべてから探す
+      // （来月へ変更したときに元の予約が残って二重にならないように）。
+      const oldBooking = AppState.state.bookings
+        .filter(b => {
+          if (b.personId !== personId) return false;
+          const os = AppState.state.slots.find(x => x.id === b.slotId);
+          return os && !os.cancelled && !os.deletedAt && os.date >= today();
+        })
+        .sort((a, b) => {
+          const sa = AppState.state.slots.find(x => x.id === a.slotId);
+          const sb = AppState.state.slots.find(x => x.id === b.slotId);
+          return String(sa?.date || "").localeCompare(String(sb?.date || ""));
+        })[0] || null;
       if (oldBooking && oldBooking.slotId === slotId) {
         notify("この候補日はすでに予約済みです。");
         return;
@@ -3108,10 +3227,10 @@
         <div class="notice">
           <strong>${fmt(slot.date)} ${esc(slot.start)} 〜 ${esc(slot.end)}</strong><br>
           会場：${esc(slot.location)}<br>
-          担当TR：${slot.trainerIds.map(id => esc(personName(id))).join(" / ")}
+          担当TR：予約確定後に表示されます
         </div>
         <p class="hint">
-          ${oldBooking ? "同じ月の現在の予約はキャンセルされ、この日時に変更されます。" : "確定すると担当TRと管理者へ通知され、スプレッドシートへ自動保存されます。"}
+          ${oldBooking ? "現在の予約はキャンセルされ、この日時に変更されます。変更前と変更後の担当TRへ通知されます。" : "確定すると担当TRと管理者へ通知され、スプレッドシートへ自動保存されます。"}
         </p>
         <button type="button" class="btn full" id="btn-confirm-booking">${oldBooking ? "日程を変更して確定する" : "この内容で予約を確定する"}</button>
         <button type="button" class="text-link" data-close>戻る</button>
@@ -3125,20 +3244,34 @@
         }
         const recipients = [personId, ...slot.trainerIds];
         if (oldBooking) {
+          const oldSlot = AppState.state.slots.find(x => x.id === oldBooking.slotId);
+          const oldLabel = oldSlot ? `${fmt(oldSlot.date)} ${oldSlot.start}〜${oldSlot.end}` : "変更前の日程";
+          const oldOnlyTrainerIds = (oldSlot?.trainerIds || []).filter(id => !slot.trainerIds.includes(id));
           AppState.state.cancelledBookings.push({...oldBooking, status: "日程変更による取消", cancelledAt: new Date().toISOString()});
           oldBooking.slotId = slotId;
+          oldBooking.month = slot.date.slice(0, 7);
           oldBooking.status = "OFF研修予定";
           oldBooking.updatedAt = new Date().toISOString();
           addLog(
-            `${person.name}さんのOFF研修日程を ${slot.date} ${slot.start} へ変更しました`,
+            `${person.name}さんのOFF研修日程を ${oldLabel} から ${slot.date} ${slot.start} へ変更しました`,
             "新人・担当TR・管理者",
             `【日程変更】OFF研修予約（${person.name}）`,
-            `${person.name}さんのOFF研修が ${fmt(slot.date)} ${slot.start}〜${slot.end}（${slot.location}）に変更されました。`,
+            `${person.name}さんのOFF研修日程が変更されました。\n変更前：${oldLabel}\n変更後：${fmt(slot.date)} ${slot.start}〜${slot.end}（${slot.location}）\n担当TR：${slot.trainerIds.map(personName).join(" / ")}`,
             recipients
           );
+          // 変更前の担当TRにも「自分の担当ではなくなった」ことを必ず知らせる
+          if (oldOnlyTrainerIds.length > 0) {
+            addLog(
+              `${person.name}さんのOFF研修（${oldLabel}）は日程変更により担当解除になりました`,
+              "変更前の担当TR・管理者",
+              `【日程変更・担当解除】OFF研修（${person.name}）`,
+              `${person.name}さんのOFF研修は ${oldLabel} から ${fmt(slot.date)} ${slot.start}〜${slot.end} へ変更されました。\n${oldLabel} の研修で、あなたが担当する新人はいなくなりました。`,
+              oldOnlyTrainerIds
+            );
+          }
         } else {
           AppState.state.bookings.push({
-            id: "bk-" + Date.now(),
+            id: "bk-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5),
             personId,
             slotId,
             month: slot.date.slice(0, 7),
@@ -3154,10 +3287,12 @@
             recipients
           );
         }
+        // 空いた旧枠・新しい枠の表示（開催確定／予約待ち）を正しくしてから保存する
+        rebuildAutoSlots();
         const syncRes = await persistLocal(true);
         $("#dialog").close();
         if (syncRes && syncRes.ok) {
-          notify("✅ OFF研修の予約を確定し、スプレッドシートへ保存しました！");
+          notify(oldBooking ? "✅ OFF研修の日程を変更し、スプレッドシートへ保存しました！" : "✅ OFF研修の予約を確定し、スプレッドシートへ保存しました！");
         } else {
           notify("⚠️ 予約は端末に保存されましたが、スプレッドシート同期を確認してください。", true);
         }
@@ -4236,6 +4371,17 @@
         if (target.dataset.adminCalDate) {
           AppState.selectedAdminDate = target.dataset.adminCalDate;
           render();
+          return;
+        }
+        if (target.id === "btn-close-pair-draw" || target.id === "btn-redraw-pairs") {
+          const isRedraw = target.id === "btn-redraw-pairs";
+          const msg = isRedraw
+            ? monthLabel(AppState.month) + "の予約なし枠だけ、ペアをランダムしなおしますか？\n予約済み枠の担当TRは変わりません。締め切り後に提出したTRも含まれます。"
+            : monthLabel(AppState.month) + "を締め切って、今提出済みのTRだけでペアを決めますか？\n決めた候補日は新人画面に表示されます（TR名は予約確定後まで出ません）。";
+          if (confirm(msg)) {
+            target.disabled = true;
+            await drawPairsForMonth(AppState.month, isRedraw);
+          }
           return;
         }
         if (target.id === "btn-add-slot" || target.id === "btn-add-slot-on-date") {
